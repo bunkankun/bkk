@@ -14,6 +14,7 @@ import yaml
 from bkk.marker_assets import hydrate_juan_markers, load_marker_asset
 from bkk.importer.cli import _find_cbeta_text, _find_cbeta_texts, run
 from bkk.importer.read.cbeta import read_cbeta
+from bkk.validator import validate_bundle
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -151,6 +152,53 @@ def test_direct_reader_emits_configured_xml_element_markers(tmp_path: Path):
     ]
     assert markers[0].id == "p1"
     assert markers[0].extras["attrs"] == {"xml:id": "p1", "rend": "test"}
+
+
+def test_apparatus_targets_section_instances(tmp_path: Path):
+    xml = tmp_path / "T01n0001.xml"
+    readings = [
+        ("front", "front", "前"),
+        ("a", "a", "甲"),
+        ("b", "b", "乙"),
+        ("c", "c", "丙"),
+        ("a", "b", "甲乙"),
+        ("missing", "b", "乙"),
+    ]
+    apparatus = "".join(
+        f'<app from="#beg{start}" to="#end{end}">'
+        f'<lem>{lemma}</lem><rdg wit="#w">異</rdg></app>'
+        for start, end, lemma in readings
+    )
+    xml.write_text(
+        f"""<TEI xmlns="http://www.tei-c.org/ns/1.0" xmlns:cb="http://www.cbeta.org/ns/1.0">
+  <text><body>
+    <p><anchor xml:id="begfront"/>前<anchor xml:id="endfront"/></p>
+    <cb:juan fun="open" n="1a"/>
+    <p><anchor xml:id="bega"/>甲<anchor xml:id="enda"/></p>
+    <cb:juan fun="open" n="1b"/>
+    <p><anchor xml:id="begb"/>乙<anchor xml:id="endb"/></p>
+    <cb:juan fun="open" n="2"/>
+    <p><anchor xml:id="begc"/>丙<anchor xml:id="endc"/></p>
+    <p><anchor xml:id="endreversed"/>丁<anchor xml:id="begreversed"/></p>
+  </body><back>{apparatus}
+    <app from="#begreversed" to="#endreversed"><lem>丁</lem><rdg wit="#w">異</rdg></app>
+  </back></text>
+</TEI>""",
+        encoding="utf-8",
+    )
+    bundle = read_cbeta(xml, {"kr_id": "KR9x0001", "old_id": xml.stem})
+    assert [juan.seq for juan in bundle.juans] == [0, 2, 3, 4]
+    assert [
+        (section.bucket, [(m.offset, m.content) for m in section.markers if m.type == "variant"])
+        for juan in bundle.juans
+        for section in juan.sections
+    ] == [
+        ("front", [(0, "前")]), ("body", [(0, "甲")]),
+        ("body", [(0, "乙")]), ("body", [(0, "丙")]),
+    ]
+    assert [entry["reason"] for entry in bundle.source_info["skipped_apparatus"]] == [
+        "cross-section", "missing-anchor", "invalid-span",
+    ]
 
 
 def test_direct_reader_emits_xml_head_voice_markers_with_paths(tmp_path: Path):
@@ -567,7 +615,7 @@ def _write_mapping_multi(path: Path, kr_id: str, old_id: str) -> Path:
     return path
 
 
-def test_run_cbeta_multivolume_manifest_rebuilt(tmp_path: Path):
+def test_run_cbeta_multivolume_manifest_covers_all_parts(tmp_path: Path):
     """End-to-end: two-file multi-volume text; manifest covers all juans."""
     root = tmp_path / "cbeta"
     fa = root / "X" / "X81" / "X81n1571.xml"
@@ -575,7 +623,15 @@ def test_run_cbeta_multivolume_manifest_rebuilt(tmp_path: Path):
     fa.parent.mkdir(parents=True)
     fb.parent.mkdir(parents=True)
     fa.write_text(_minimal_cbeta_xml("X81n1571", [1, 2]), encoding="utf-8")
-    fb.write_text(_minimal_cbeta_xml("X82n1571", [3, 4]), encoding="utf-8")
+    companion = _minimal_cbeta_xml("X82n1571", [2, 3]).replace(
+        "<p>文2</p>",
+        '<p xml:id="p-source"><anchor xml:id="beg1"/>文<anchor xml:id="end1"/>2</p>',
+    ).replace(
+        "</body>",
+        '</body><back><app from="#beg1" to="#end1">'
+        '<lem>文</lem><rdg wit="#w">字</rdg></app></back>',
+    )
+    fb.write_text(companion, encoding="utf-8")
 
     mapping = _write_mapping_multi(tmp_path / "mapping.csv", "KR9x0099", "X81n1571")
     out = tmp_path / "out"
@@ -586,6 +642,7 @@ def test_run_cbeta_multivolume_manifest_rebuilt(tmp_path: Path):
         "--mapping", str(mapping),
         "--text-id", "KR9x0099",
         "--out", str(out),
+        "--xml-element", "p",
         "--yes",
     ])
 
@@ -601,6 +658,13 @@ def test_run_cbeta_multivolume_manifest_rebuilt(tmp_path: Path):
     identifiers = manifest["metadata"]["identifiers"]
     assert identifiers["cbeta"] == "X81n1571"
     assert identifiers["cbeta_old_id"] == "X81n1571"
+    assert manifest["editions"] == [{"short": "w"}]
+    for part in parts[2:]:
+        juan = yaml.safe_load((bundle_root / part["filename"]).read_text(encoding="utf-8"))
+        assert juan["metadata"]["source"]["old_id"] == "X82n1571"
+    asset = load_marker_asset(bundle_root, manifest, 3)
+    assert any(marker.get("w") == "字" for marker in asset["markers"]["body"])
+    assert not validate_bundle(bundle_root).has_errors
 
 
 def _minimal_cbeta_xml_milestone(xml_id: str, juan_nums: list[int]) -> str:

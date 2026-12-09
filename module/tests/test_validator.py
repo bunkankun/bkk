@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from bkk.importer.cli import _find_tls_texts
+from bkk.importer.ir import Bundle, Juan, Marker, Section
 from bkk.importer.read.tls import read_tls
 from bkk.importer.write.bundle import write_bundle
 from bkk.validator import validate_bundle
@@ -49,6 +50,26 @@ def bundle_copy(fresh_bundle: Path, tmp_path: Path) -> Path:
 
 def _rule_ids(report: Report) -> set[str]:
     return {f.rule_id for f in report.findings}
+
+
+def test_validator_checks_external_variant_spans_and_warns_on_lemma_mismatch(tmp_path):
+    text_id = "KR9x0001"
+    variants = [
+        Marker(type="variant", offset=0, content="甲。", extras={"length": 1, "w": "丙"}),
+        Marker(type="variant", offset=1, content="丁", extras={"length": 1, "w": "丙"}),
+        Marker(type="variant", offset=1, content="乙", extras={"length": 2, "w": "丙"}),
+        Marker(type="variant", offset=2, extras={"length": 0, "w": "丙"}),
+    ]
+    section = Section(head_text="", head_marker_id="", text="甲乙", markers=variants)
+    write_bundle(Bundle(text_id, [Juan(1, [section])]), tmp_path)
+
+    report = validate_bundle(tmp_path / text_id)
+    findings = [f for f in report.findings if f.rule_id.startswith("JUAN_VARIANT_")]
+    assert len(findings) == 4
+    assert {(f.rule_id, f.severity) for f in findings} == {
+        ("JUAN_VARIANT_SPAN_BOUNDS", "error"),
+        ("JUAN_VARIANT_LEMMA_MISMATCH", "warning"),
+    }
 
 
 def test_fresh_bundle_passes_structural_rules(fresh_bundle: Path):

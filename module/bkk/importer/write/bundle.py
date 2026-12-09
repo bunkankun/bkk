@@ -140,6 +140,8 @@ def _build_juan_dict(
     text_id: str, seq: int, edition_short: str,
     front: dict, body: dict, back: dict | None,
     metadata: dict,
+    *,
+    source: dict | None = None,
 ) -> dict:
     """Build the juan dict (with zeroed self-hash; caller patches)."""
     d: dict = {
@@ -158,7 +160,9 @@ def _build_juan_dict(
     if "title" in metadata:
         md["title"] = metadata["title"]
     md["edition"] = {"short": edition_short.lower()}
-    if "source" in metadata:
+    if source is not None:
+        md["source"] = source
+    elif "source" in metadata:
         md["source"] = metadata["source"]
     d["metadata"] = md
     d["hash"] = ZERO_HASH
@@ -356,8 +360,7 @@ def build_manifest(
             "identifier": "bkk:encoding/kanripo-pua-v1",
             "hash": ZERO_HASH,
         }
-    # Master-only top-level enumeration of documentary editions (KRP only;
-    # TLS bundles don't populate ``editions``).
+    # KRP declares documentary editions and CBETA declares apparatus witnesses.
     if not is_edition and editions_list:
         manifest["editions"] = [marker_to_flow(e) for e in editions_list]
     manifest["assets"] = assets
@@ -435,6 +438,9 @@ def write_bundle(
             text_id, juan.seq, edition_short,
             bucket_dicts["front"], bucket_dicts["body"], back_dict,
             bundle.metadata,
+            source=(
+                juan.metadata.get("source") if juan.metadata.get("flavor") == "cbeta" else None
+            ),
         )
         edition_juan_hash = _juan_self_hash(edition_juan)
         edition_juan["hash"] = edition_juan_hash

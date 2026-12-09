@@ -84,13 +84,18 @@ def _check_orphan_juans(ctx: ValidationContext) -> None:
 
 def _check_editions(ctx: ValidationContext) -> None:
     declared: dict[str, dict] = {}
+    is_cbeta = False
     if isinstance(ctx.master_manifest.data, dict):
+        metadata = ctx.master_manifest.data.get("metadata")
+        source = metadata.get("source") if isinstance(metadata, dict) else None
+        is_cbeta = isinstance(source, dict) and source.get("repository") == "cbeta"
         for ed in ctx.master_manifest.data.get("editions") or []:
             if isinstance(ed, dict) and isinstance(ed.get("short"), str):
                 declared[ed["short"]] = ed
 
     present = set(ctx.editions.keys())
-    declared_set = set(declared.keys())
+    # Direct CBETA declares apparatus witnesses, which have no physical bundles.
+    declared_set = set() if is_cbeta else set(declared)
 
     for short in declared_set - present:
         ctx.report.add(

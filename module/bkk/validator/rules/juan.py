@@ -5,6 +5,7 @@ from __future__ import annotations
 import unicodedata
 
 from ..context import ValidationContext, LoadedFile
+from bkk.importer.charset import is_allowed_body_char
 from bkk.marker_assets import (
     STRUCTURAL_MARKER_TYPES,
     VALID_BUCKETS,
@@ -18,6 +19,7 @@ KNOWN_MARKER_TYPES = {
     "kr:org-directive", "kr:non-cjk", "kr:newline",
     "tls:head", "tls:seg", "tls:ann",
     "tls:div-start", "tls:div-end",
+    "cbeta:juan-start", "cbeta:juan-end", "cbeta:mulu", "xml-element",
 }
 
 REQUIRED_JUAN_KEYS = ("canonical_identifier", "seq", "body", "metadata", "hash")
@@ -239,6 +241,27 @@ def _check_markers(
                 out_of_order = True
             last_offset = offset
 
+        if mtype == "variant" and isinstance(offset, int) and 0 <= offset <= text_len:
+            prefix = f"{bucket_name}.markers[{i}]"
+            content = m.get("content")
+            length = m.get("length")
+            if length is None:
+                length = len(content) if isinstance(content, str) else 0
+            if type(length) is not int or not 0 <= length <= text_len - offset:
+                ctx.report.add(
+                    "JUAN_VARIANT_SPAN_BOUNDS", "error", lf.rel,
+                    f"{prefix} length {length!r} exceeds the valid span at offset {offset}",
+                )
+            elif isinstance(content, str):
+                lemma = "".join(
+                    ch for ch in unicodedata.normalize("NFC", content) if is_allowed_body_char(ch)
+                )
+                if lemma != text[offset:offset + length]:
+                    ctx.report.add(
+                        "JUAN_VARIANT_LEMMA_MISMATCH", "warning", lf.rel,
+                        f"{prefix} lemma differs from text at offset {offset} (length {length})",
+                    )
+
         if isinstance(mid, str) and mid:
             # tls:div-start / tls:div-end intentionally share the bracketed
             # head's xml:id as a structural correlation (open/close pairs +
@@ -252,10 +275,8 @@ def _check_markers(
                     )
                 else:
                     seen_ids[mid] = i
-            # tls:ann markers carry annotation UUIDs and voice markers carry
-            # juan-local r1/c1 ids — neither follows the standard
-            # <text-id>_<edition>_<location> form. Skip the format check.
-            if mtype not in ("tls:ann", "voice"):
+            # Annotation UUIDs, local voice IDs, and source XML IDs have their own formats.
+            if mtype not in ("tls:ann", "voice", "xml-element"):
                 _check_marker_id_format(
                     ctx, lf, bucket_name, i, mid, allowed_marker_editions,
                 )

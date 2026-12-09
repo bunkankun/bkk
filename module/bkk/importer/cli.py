@@ -869,39 +869,24 @@ def _run_cbeta(args) -> int:
                   file=sys.stderr)
             return 0
 
-    from collections import Counter
-    multi_kr_ids = {
-        kr for kr, n in Counter(r["kr_id"] for r, _ in pairs).items() if n > 1
-    }
-
     if len(pairs) > 1 and not args.yes:
         if not _confirm_bulk([(row["kr_id"], path) for row, path in pairs]):
             print("aborted.", file=sys.stderr)
             return 1
 
     rc = 0
-    seen_kr_ids: set[str] = set()
+    targets: dict[str, list[tuple[dict[str, str], Path]]] = {}
     for row, text_xml in pairs:
-        kr_id = row["kr_id"]
-        is_companion = kr_id in seen_kr_ids and kr_id in multi_kr_ids
-        seen_kr_ids.add(kr_id)
+        targets.setdefault(row["kr_id"], []).append((row, text_xml))
+    for kr_id, sources in targets.items():
         try:
             _import_one_cbeta(
-                args, row, text_xml,
+                args, sources,
                 sample=args.sample if len(pairs) == 1 else None,
-                skip_manifest_writes=is_companion,
             )
         except Exception as exc:  # noqa: BLE001
-            label = row.get("old_id") or row.get("kr_id") or text_xml.name
-            print(f"error importing {label}: {exc}", file=sys.stderr)
+            print(f"error importing {kr_id}: {exc}", file=sys.stderr)
             rc = 1
-
-    if multi_kr_ids:
-        from bkk.repair.manifest import rebuild_manifests
-        for kr_id in sorted(multi_kr_ids):
-            eff = _effective_out_root(args.out_root, kr_id, args.by_section)
-            rebuild_manifests(eff / kr_id)
-
     return rc
 
 
@@ -1101,10 +1086,10 @@ def _skip_filter_cbeta_pairs(
 
 
 def _import_one_cbeta(
-    args, row: dict[str, str], text_xml: Path, *,
+    args, sources: list[tuple[dict[str, str], Path]], *,
     sample: Path | None,
-    skip_manifest_writes: bool = False,
 ) -> str:
+    row, text_xml = sources[0]
     kr_id = row["kr_id"]
     old_id = row["old_id"]
 
@@ -1113,13 +1098,33 @@ def _import_one_cbeta(
     bundle = read_cbeta(
         text_xml, row, xml_elements=getattr(args, "xml_elements", None),
     )
+    if len(sources) > 1:
+        editions = {entry["short"]: entry for entry in bundle.metadata.get("editions", [])}
+        companions = []
+        for companion_row, companion_path in sources[1:]:
+            companion = read_cbeta(
+                companion_path, companion_row,
+                xml_elements=getattr(args, "xml_elements", None),
+            )
+            if companion.edition_short != bundle.edition_short:
+                raise ValueError(f"{companion_path.name}: inconsistent CBETA base edition")
+            for juan in companion.juans:
+                if bundle.juans:
+                    juan.seq = max(juan.seq, bundle.juans[-1].seq + 1)
+                bundle.juans.append(juan)
+            for entry in companion.metadata.get("editions", []):
+                editions.setdefault(entry["short"], entry)
+            companions.append(companion.source_info)
+        if editions:
+            bundle.metadata["editions"] = list(editions.values())
+            bundle.witnesses = list(editions)
+        bundle.source_info["companion_volumes"] = companions
 
     effective_out = _effective_out_root(args.out_root, kr_id, args.by_section)
     existing = inspect_existing_bundle(effective_out, kr_id)
     if (
         _on_exists_wipe_before_overwrite(args)
         and existing.state != "empty"
-        and not skip_manifest_writes
     ):
         _wipe_existing_bundle(effective_out, kr_id)
         existing = inspect_existing_bundle(effective_out, kr_id)
@@ -1151,7 +1156,6 @@ def _import_one_cbeta(
 
     summary = write_bundle(
         bundle, effective_out,
-        skip_manifest_writes=skip_manifest_writes,
         annotations_root=getattr(args, "annotations_out", None),
     )
     print(

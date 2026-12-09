@@ -71,21 +71,18 @@ def _append_text(text: str, text_buf: list[str], markers: list[Marker]) -> None:
     if not text:
         return
 
-    def offset() -> int:
-        return sum(len(p) for p in text_buf)
-
     for ch in unicodedata.normalize("NFC", text):
         if is_allowed_body_char(ch):
             text_buf.append(ch)
         elif ch == "\u3000":
             markers.append(Marker(
-                type="indent", offset=offset(), content=ch, id="",
+                type="indent", offset=len(text_buf), content=ch, id="",
             ))
         elif ch.isspace():
             continue
         else:
             markers.append(Marker(
-                type="punctuation", offset=offset(), content=ch, id="",
+                type="punctuation", offset=len(text_buf), content=ch, id="",
             ))
 
 
@@ -105,7 +102,10 @@ class _DirectReader:
         self.juans: list[Juan] = []
         self.mulu_indexes: dict[str, int] = {}
         self.seen_ids: dict[str, int] = {}
-        self.anchor_offsets: dict[str, tuple[str, int]] = {}
+        self.anchor_offsets: dict[str, tuple[int, int]] = {}
+        self.anchor_sections: dict[int, Section] = {}
+        self.section_number = 0
+        self.ambiguous_anchors: set[str] = set()
         self.head_indexes: dict[str, int] = {}
         self.head_stack: list[tuple[int, tuple[int, ...]]] = []
         self.head_child_counts: dict[tuple[int, ...], int] = {}
@@ -114,7 +114,7 @@ class _DirectReader:
         self.use_milestone_juan = use_milestone_juan
 
     def offset(self) -> int:
-        return sum(len(p) for p in self.text_buf)
+        return len(self.text_buf)
 
     def unique_id(self, raw_id: str) -> str:
         if not raw_id:
@@ -126,12 +126,16 @@ class _DirectReader:
         return f"{raw_id}_dup{count}"
 
     def finish_juan(self) -> None:
+        section_number = self.section_number
+        self.section_number += 1
         if not self.text_buf and not self.markers:
             return
         try:
             seq = int(self.current_label)
         except ValueError:
             seq = len(self.juans) + 1
+        if self.juans:
+            seq = max(seq, self.juans[-1].seq + 1)
         section = Section(
             head_text=self.current_jhead,
             head_marker_id=(
@@ -149,6 +153,7 @@ class _DirectReader:
         if self.current_jhead:
             metadata["juan_label"] = self.current_jhead
         self.juans.append(Juan(seq=seq, sections=[section], metadata=metadata))
+        self.anchor_sections[section_number] = section
         self.text_buf = []
         self.markers = []
 
@@ -315,31 +320,9 @@ class _DirectReader:
     def record_anchor(self, el) -> None:
         xml_id = _xmlid(el)
         if xml_id.startswith(("beg", "end")):
-            self.anchor_offsets[xml_id] = (self.current_label, self.offset())
-
-    def attach_variant(
-        self,
-        *,
-        label: str,
-        offset: int,
-        length: int,
-        lemma: str,
-        readings: dict[str, str],
-    ) -> None:
-        for juan in self.juans:
-            if juan.seq == _juan_seq(label):
-                break
-        else:
-            return
-        if not juan.sections:
-            return
-        juan.sections[0].markers.append(Marker(
-            type="variant",
-            offset=offset,
-            content=lemma,
-            id="",
-            extras={"length": length, **readings},
-        ))
+            if xml_id in self.anchor_offsets:
+                self.ambiguous_anchors.add(xml_id)
+            self.anchor_offsets[xml_id] = (self.section_number, self.offset())
 
     def walk(self, el) -> None:
         for child in el.iterchildren():
@@ -422,13 +405,6 @@ def _source_info_header(tree) -> dict:
     return out
 
 
-def _juan_seq(label: str) -> int:
-    try:
-        return int(label)
-    except ValueError:
-        return 0
-
-
 def _wit_label(witness_el) -> str:
     raw = _reading_text(witness_el)
     return raw.strip("【】[]()（）").strip() or _strip_ref(_xmlid(witness_el))
@@ -455,17 +431,14 @@ def _attach_apparatus_variants(
     tree,
     reader: _DirectReader,
     wit_map: dict[str, str],
-) -> list[dict]:
+) -> tuple[list[dict], list[dict]]:
     used_witnesses: dict[str, dict] = {}
+    skipped: list[dict] = []
     for app in tree.findall(f".//{_q('back')}//{_q('app')}"):
         from_id = _strip_ref(app.get("from", ""))
         to_id = _strip_ref(app.get("to", ""))
-        if not from_id or not to_id:
-            continue
         start = reader.anchor_offsets.get(from_id)
         end = reader.anchor_offsets.get(to_id)
-        if start is None or end is None or start[0] != end[0]:
-            continue
 
         lem = app.find(_q("lem"))
         if lem is None:
@@ -478,23 +451,33 @@ def _attach_apparatus_variants(
                 if not key:
                     continue
                 readings[key] = reading
-                used_witnesses.setdefault(key, {"short": key})
 
         if not readings:
             continue
-        reader.attach_variant(
-            label=start[0],
-            offset=start[1],
-            length=max(0, end[1] - start[1]),
-            lemma=lemma,
-            readings=readings,
-        )
+        if from_id in reader.ambiguous_anchors or to_id in reader.ambiguous_anchors:
+            reason = "ambiguous-anchor"
+        elif start is None or end is None:
+            reason = "missing-anchor"
+        elif start[0] != end[0]:
+            reason = "cross-section"
+        else:
+            section = reader.anchor_sections.get(start[0])
+            if section is not None and 0 <= start[1] <= end[1] <= len(section.text):
+                section.markers.append(Marker(
+                    type="variant", offset=start[1], content=lemma,
+                    extras={"length": end[1] - start[1], **readings},
+                ))
+                for key in readings:
+                    used_witnesses.setdefault(key, {"short": key})
+                continue
+            reason = "invalid-span"
+        skipped.append({"from": from_id, "to": to_id, "reason": reason})
 
     for xml_id, label in wit_map.items():
         if label in used_witnesses:
             used_witnesses[label]["label"] = label
             used_witnesses[label]["source_xml_id"] = xml_id
-    return list(used_witnesses.values())
+    return list(used_witnesses.values()), skipped
 
 
 def _derive_edition(tree, old_id: str) -> str:
@@ -526,7 +509,7 @@ def read_cbeta(text_xml: Path, row: dict[str, str], *, xml_elements=None) -> Bun
     reader.walk(body)
     reader.finish_juan()
     wit_map = _witness_map(tree)
-    variant_editions = _attach_apparatus_variants(tree, reader, wit_map)
+    variant_editions, skipped = _attach_apparatus_variants(tree, reader, wit_map)
 
     identifiers = {
         "krp": kr_id,
@@ -539,6 +522,8 @@ def read_cbeta(text_xml: Path, row: dict[str, str], *, xml_elements=None) -> Bun
 
     title = row.get("title") or _preferred_title(tree)
     source = {"repository": "cbeta", "path": str(text_xml), "old_id": old_id}
+    for juan in reader.juans:
+        juan.metadata["source"] = source
     metadata = {
         "title": title,
         "identifiers": identifiers,
@@ -559,6 +544,8 @@ def read_cbeta(text_xml: Path, row: dict[str, str], *, xml_elements=None) -> Bun
         },
         "tei": _source_info_header(tree),
     }
+    if skipped:
+        source_info["skipped_apparatus"] = skipped
 
     return Bundle(
         text_id=kr_id,
