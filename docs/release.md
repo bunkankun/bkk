@@ -74,7 +74,10 @@ bkk repo --corpus ROOT update --text-prefix KR6e0021 -m "Canonicalization"
   never touched in v1.
 - **Pre-existing validation errors block the script.** Resolve them
   first or release the affected bundle separately once fixed.
-- **Other checkouts.** After publication, other corpus checkouts (e.g.
-  the production server) pick up the new commits through their normal
-  `bkk repo pull` / sync path; merged corpus indexes there need the
-  usual refresh.
+- **Other checkouts.** After publication, bring every other corpus
+  checkout (local cache, production server) up to date with
+  `scripts/sync-corpus.sh --corpus ROOT`: it pulls all bundle repos
+  (`git pull --ff-only`, parallel), rebuilds only the per-bundle
+  indexes whose files changed, and recompiles the merged corpus index.
+  Diverged bundles abort the run; resolve them with
+  `bkk repo sync-diverged` and re-run.
