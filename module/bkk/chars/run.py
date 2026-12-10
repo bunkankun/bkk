@@ -14,7 +14,7 @@ import datetime
 import re
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -164,6 +164,8 @@ def run_canonicalize(
                 )
             elif stats["substitutions"] or stats["manifest_changed"]:
                 rewrote_bundles += 1
+            for warning in stats.get("warnings", []):
+                _emit_warning(log_fh, warning)
             for line in stats["lines"]:
                 print(line)
 
@@ -176,7 +178,7 @@ def run_canonicalize(
                     stats = _process_bundle(
                         bundle_dir, text_id,
                         ctx=ctx, dry_run=dry_run,
-                        log_fh=log_fh, abort_on_error=abort_on_error,
+                        abort_on_error=abort_on_error,
                     )
                 except (RuntimeError, ValueError, FileNotFoundError) as exc:
                     _emit_error(log_fh, f"[{text_id}] error: {exc}")
@@ -185,7 +187,7 @@ def run_canonicalize(
                 record_result(bundle_dir, stats)
         else:
             max_workers = min(jobs, len(bundle_dirs))
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            with ProcessPoolExecutor(max_workers=max_workers) as pool:
                 futures = {
                     pool.submit(
                         _process_bundle,
@@ -193,7 +195,6 @@ def run_canonicalize(
                         bundle_dir.name,
                         ctx=ctx,
                         dry_run=dry_run,
-                        log_fh=log_fh,
                         abort_on_error=abort_on_error,
                     ): bundle_dir
                     for bundle_dir in bundle_dirs
@@ -314,7 +315,7 @@ def run_revert(
                     print(line)
         else:
             max_workers = min(jobs, len(bundle_dirs))
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            with ProcessPoolExecutor(max_workers=max_workers) as pool:
                 futures = {
                     pool.submit(_run_revert_bundle, bundle_dir, dry_run=dry_run): bundle_dir
                     for bundle_dir in bundle_dirs
@@ -858,7 +859,6 @@ def _process_bundle(
     *,
     ctx: CanonicalizationContext,
     dry_run: bool,
-    log_fh: TextIO | None = None,
     abort_on_error: bool = False,
 ) -> dict[str, Any]:
     manifest_path = bundle_dir / f"{text_id}.manifest.yaml"
@@ -873,6 +873,7 @@ def _process_bundle(
         raise RuntimeError(f"no master juan files found under {bundle_dir}")
 
     lines: list[str] = []
+    warnings: list[str] = []
     total_subs = 0
     total_unmapped = 0
     pending_juans: list[tuple[Path, dict, str]] = []  # (path, juan_data, new_hash)
@@ -895,6 +896,7 @@ def _process_bundle(
                 "skipped_existing": True,
                 "manifest_changed": False,
                 "lines": lines,
+                "warnings": warnings,
             }
         loaded_juans.append(
             (seq, juan_path, hydrate_juan_markers(data, marker_asset))
@@ -924,8 +926,7 @@ def _process_bundle(
                 )
             for u in bucket_unmapped:
                 ch = chr(u.codepoint)
-                _emit_warning(
-                    log_fh,
+                warnings.append(
                     f"[{text_id}] {juan_path.name} [{bucket_name}] "
                     f"offset {u.offset}: unmapped U+{u.codepoint:04X} {ch!r}",
                 )
@@ -989,6 +990,7 @@ def _process_bundle(
             "skipped_existing": False,
             "manifest_changed": manifest_changed,
             "lines": lines,
+            "warnings": warnings,
         }
 
     if pending_juans:
@@ -1018,6 +1020,7 @@ def _process_bundle(
         "skipped_existing": False,
         "manifest_changed": manifest_changed,
         "lines": lines,
+        "warnings": warnings,
     }
 
 

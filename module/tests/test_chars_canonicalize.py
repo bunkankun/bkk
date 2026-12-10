@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-import threading
 
 import pytest
 import yaml
@@ -447,25 +446,44 @@ def test_run_revert_recovers_orphan_stale_marker_asset(tmp_path: Path):
     assert new_manifest["hash"] == manifest_hash(new_manifest)
 
 
-def test_run_revert_jobs_processes_bundles_concurrently(tmp_path: Path, monkeypatch):
+class _RecordingPool:
+    """Inline stand-in for ProcessPoolExecutor recording the worker count."""
+
+    def __init__(self, max_workers=None):
+        self.max_workers = max_workers
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def submit(self, fn, *args, **kwargs):
+        from concurrent.futures import Future
+        self.calls.append(fn)
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+
+
+def test_run_revert_jobs_uses_worker_processes(tmp_path: Path, monkeypatch):
     bundle_a = tmp_path / "KR0chr03"
     bundle_b = tmp_path / "KR0chr04"
     bundle_a.mkdir()
     bundle_b.mkdir()
 
-    barrier = threading.Barrier(2)
-    lock = threading.Lock()
-    active = 0
-    max_active = 0
+    pools = []
+
+    class Recording(_RecordingPool):
+        def __init__(self, max_workers=None):
+            super().__init__(max_workers)
+            pools.append(self)
 
     def fake_run_revert_bundle(bundle_dir: Path, *, dry_run: bool):
-        nonlocal active, max_active
-        with lock:
-            active += 1
-            max_active = max(max_active, active)
-        barrier.wait(timeout=2)
-        with lock:
-            active -= 1
         return {
             "juans": 1,
             "reverted": 0,
@@ -478,24 +496,26 @@ def test_run_revert_jobs_processes_bundles_concurrently(tmp_path: Path, monkeypa
         lambda out_root, text_ids, log_fh=None: [bundle_a, bundle_b],
     )
     monkeypatch.setattr("bkk.chars.run._run_revert_bundle", fake_run_revert_bundle)
+    monkeypatch.setattr("bkk.chars.run.ProcessPoolExecutor", Recording)
 
     assert run_revert(tmp_path, text_ids=[bundle_a.name, bundle_b.name], log_file=None, jobs=2) == 0
-    assert max_active == 2
+    assert len(pools) == 1
+    assert pools[0].max_workers == 2
+    assert len(pools[0].calls) == 2
 
 
-def test_run_canonicalize_jobs_processes_bundles_concurrently(
-    tmp_path: Path,
-    monkeypatch,
-):
+def test_run_canonicalize_jobs_uses_worker_processes(tmp_path: Path, monkeypatch):
     bundle_a = tmp_path / "KR0chr05"
     bundle_b = tmp_path / "KR0chr06"
     bundle_a.mkdir()
     bundle_b.mkdir()
 
-    barrier = threading.Barrier(2)
-    lock = threading.Lock()
-    active = 0
-    max_active = 0
+    pools = []
+
+    class Recording(_RecordingPool):
+        def __init__(self, max_workers=None):
+            super().__init__(max_workers)
+            pools.append(self)
 
     def fake_process_bundle(
         bundle_dir: Path,
@@ -503,16 +523,8 @@ def test_run_canonicalize_jobs_processes_bundles_concurrently(
         *,
         ctx: CanonicalizationContext,
         dry_run: bool,
-        log_fh,
         abort_on_error: bool,
     ):
-        nonlocal active, max_active
-        with lock:
-            active += 1
-            max_active = max(max_active, active)
-        barrier.wait(timeout=2)
-        with lock:
-            active -= 1
         return {
             "juans": 1,
             "substitutions": 0,
@@ -526,6 +538,7 @@ def test_run_canonicalize_jobs_processes_bundles_concurrently(
         lambda out_root, text_ids, log_fh=None: [bundle_a, bundle_b],
     )
     monkeypatch.setattr("bkk.chars.run._process_bundle", fake_process_bundle)
+    monkeypatch.setattr("bkk.chars.run.ProcessPoolExecutor", Recording)
 
     assert run_canonicalize(
         tmp_path,
@@ -534,7 +547,64 @@ def test_run_canonicalize_jobs_processes_bundles_concurrently(
         log_file=None,
         jobs=2,
     ) == 0
-    assert max_active == 2
+    assert len(pools) == 1
+    assert pools[0].max_workers == 2
+    assert len(pools[0].calls) == 2
+
+
+def _write_substitutable_bundle(bundle_dir: Path, text_id: str) -> None:
+    """Write a minimal bundle whose body needs one toy-ctx substitution."""
+    bundle_dir.mkdir()
+    original = "周" + chr(0x5434) + "易"
+    juan_name = f"{text_id}_001.yaml"
+    juan = {
+        "canonical_identifier": f"bkk:krp/{text_id}/bkk/v1/juan/1",
+        "seq": 1,
+        "body": {"text": original, "hash": sha256_text(original)},
+        "metadata": {"title": "Jobs test", "edition": {"short": "bkk"}},
+        "hash": ZERO_HASH,
+    }
+    juan["hash"] = _self_hash(juan)
+    (bundle_dir / juan_name).write_text(dump(juan), encoding="utf-8")
+    manifest = {
+        "canonical_identifier": f"bkk:krp/{text_id}/v1",
+        "canonical_location": f"https://kanripo.org/bkk/{text_id}/v1",
+        "canonical_set": {
+            "identifier": "bkk:charset/test-v1",
+            "hash": "sha256:" + "2" * 64,
+        },
+        "assets": {
+            "parts": [
+                marker_to_flow({"seq": 1, "filename": juan_name, "hash": juan["hash"]}),
+            ],
+        },
+        "table_of_contents": [],
+        "metadata": {"title": "Jobs test", "edition": {"short": "bkk"}},
+        "hash": ZERO_HASH,
+    }
+    manifest["hash"] = manifest_hash(manifest)
+    (bundle_dir / f"{text_id}.manifest.yaml").write_text(dump(manifest), encoding="utf-8")
+
+
+def test_run_canonicalize_jobs_real_worker_processes(tmp_path: Path):
+    """End-to-end jobs>1 run in actual worker processes (no monkeypatching)."""
+    ids = ["KR0chr10", "KR0chr11"]
+    for text_id in ids:
+        _write_substitutable_bundle(tmp_path / text_id, text_id)
+
+    assert run_canonicalize(
+        tmp_path,
+        ctx=_toy_ctx(),
+        text_ids=ids,
+        log_file=None,
+        jobs=2,
+    ) == 0
+
+    for text_id in ids:
+        juan = yaml.safe_load(
+            (tmp_path / text_id / f"{text_id}_001.yaml").read_text(encoding="utf-8")
+        )
+        assert juan["body"]["text"] == "周" + chr(0x5449) + "易"
 
 
 def test_run_canonicalize_rejects_nonpositive_jobs(tmp_path: Path, monkeypatch):

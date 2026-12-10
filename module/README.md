@@ -415,3 +415,14 @@ The output is split into three (or four, with `--bundles`) sections:
 
 Exit code is `0` on success; `2` if neither `--corpus` nor a corpus default
 is available.
+
+## Release
+
+Publishing (re-)imported bundles requires the canonicalization step the
+importer does not perform: `bkk chars canonicalize` (step 5, substitution
+against the canonical character set) must run **before** validation and
+publication. Use `scripts/release-bundles.sh --corpus ROOT <text-id>…`
+to run the whole sequence (canonicalize → validate → index build →
+commit + push), or follow the manual steps in
+[docs/release.md](../docs/release.md). Skipping step 5 publishes
+un-canonicalized text.
